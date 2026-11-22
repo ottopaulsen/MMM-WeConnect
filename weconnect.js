@@ -3,12 +3,12 @@
  *
  * The old VW WeConnect portal (portal.volkswagen-we.com) was shut down.
  * This implementation uses the EU Data Act portal at
- * https://eu-data-act.drivesomethinggreater.com, which publishes 15-minute
+ * https://eu-data-act.vwgroup-datahub.com, which publishes 15-minute
  * vehicle snapshots (battery, range, charging, mileage, etc.) for all VW
  * Group brands.
  *
  * PREREQUISITE: You must activate continuous data once in a browser:
- *   1. Go to https://eu-data-act.drivesomethinggreater.com/
+ *   1. Go to https://eu-data-act.vwgroup-datahub.com/
  *   2. Log in with your VW credentials (same email/password as the app)
  *   3. Connect your car under "Data clusters → Vehicle overview"
  *   4. Click "Get customised data" → select All data, frequency 15 minutes
@@ -22,7 +22,7 @@ const zlib = require("zlib");
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 
-const BASE_URL       = "https://eu-data-act.drivesomethinggreater.com";
+const BASE_URL       = "https://eu-data-act.vwgroup-datahub.com";
 const IDENTITY_BASE  = "https://identity.vwgroup.io";
 const OIDC_CLIENT_ID = "9b58543e-1c15-4193-91d5-8a14145bebb0@apps_vw-dilab_com";
 const OIDC_SCOPE     = "openid cars profile";

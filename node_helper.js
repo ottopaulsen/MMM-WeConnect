@@ -194,7 +194,7 @@ module.exports = NodeHelper.create({
         const vins = await this.api.listVehicles();
         if (!vins.length) throw new Error(
             "No vehicles found in the EU Data Act portal. " +
-            "Please set up continuous data at https://eu-data-act.drivesomethinggreater.com/"
+            "Please set up continuous data at https://eu-data-act.vwgroup-datahub.com/"
         );
         if (vins.length > 1) {
             console.log(this.name + ": Multiple VINs found: " + vins.join(", ") + ". Using first. Add 'vin' to config to pick one.");
@@ -205,7 +205,7 @@ module.exports = NodeHelper.create({
     },
 
     async readData() {
-        const online = await dns.lookup("eu-data-act.drivesomethinggreater.com").then(() => true).catch(() => false);
+        const online = await dns.lookup("eu-data-act.vwgroup-datahub.com").then(() => true).catch(() => false);
         if (!online) {
             console.log(this.name + ": No internet available");
             this.carData.set("apiConnection", { label: "API Connection", value: "NO INTERNET", suffix: "" });

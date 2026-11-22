@@ -2,7 +2,7 @@
 
 MagicMirror module for Volkswagen cars via the **EU Data Act portal** — the only working data source for VW Group vehicles after the old WeConnect portal was shut down.
 
-> ⚠️ **The old VW WeConnect portal (`portal.volkswagen-we.com`) has been shut down.** This module has been rewritten from scratch to use the EU Data Act portal (`eu-data-act.drivesomethinggreater.com`).
+> ⚠️ **The old VW WeConnect portal (`portal.volkswagen-we.com`) has been shut down.** This module has been rewritten from scratch to use the EU Data Act portal (`eu-data-act.vwgroup-datahub.com`, formerly `eu-data-act.drivesomethinggreater.com`).
 
 ## Screenshots
 
@@ -35,7 +35,7 @@ Data is updated by the portal approximately every 15 minutes **when the car is a
 
 Before the module works, you must activate continuous data delivery once in a browser:
 
-1. Open **[https://eu-data-act.drivesomethinggreater.com/](https://eu-data-act.drivesomethinggreater.com/)**
+1. Open **[https://eu-data-act.vwgroup-datahub.com/](https://eu-data-act.vwgroup-datahub.com/)**
 2. Log in with your **VW account** (same email/password as the VW app)
 3. Go to **Data clusters → Vehicle overview**
 4. Click **Connect your car** if your car is not already listed
