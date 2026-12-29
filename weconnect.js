@@ -24,10 +24,14 @@ const zlib = require("zlib");
 
 const BASE_URL       = "https://eu-data-act.vwgroup-datahub.com";
 const IDENTITY_BASE  = "https://identity.vwgroup.io";
+const GROUP_AUTHORIZE_URL = "https://group.identity.vwgroup.io/authorize";
 const OIDC_CLIENT_ID = "9b58543e-1c15-4193-91d5-8a14145bebb0@apps_vw-dilab_com";
 const OIDC_SCOPE     = "openid cars profile";
 const OIDC_REDIRECT  = BASE_URL + "/login";
-const OIDC_STATE     = "de__en__VOLKSWAGEN_PASSENGER_CARS";
+const PORTAL_BRAND    = "VOLKSWAGEN_PASSENGER_CARS";
+const PORTAL_COUNTRY  = "de";
+const PORTAL_LANGUAGE = "en";
+const OIDC_STATE     = `${PORTAL_COUNTRY}__${PORTAL_LANGUAGE}__${PORTAL_BRAND}`;
 const USER_AGENT     = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
 const NO_CONTENT_SUFFIX = "_no_content_found.zip";
 
@@ -63,10 +67,13 @@ const SUM_FALLBACKS = [{
 
 // ─── HTML helpers ────────────────────────────────────────────────────────────
 
+// Any <form>, with or without action: Auth0's universal login (/u/login) omits
+// it and the browser posts back to the page URL (callers resolve null that way).
 function parseFirstForm(html) {
-    const m = /<form\b[^>]*\baction=("[^"]*"|'[^']*'|[^\s>]+)[^>]*>([\s\S]*?)<\/form>/i.exec(html);
+    const m = /<form\b([^>]*)>([\s\S]*?)<\/form>/i.exec(html || "");
     if (!m) return { action: null, fields: {} };
-    const action = m[1].replace(/^['"]|['"]$/g, "");
+    const am = /\baction=("[^"]*"|'[^']*'|[^\s>]+)/i.exec(m[1]);
+    const action = am ? am[1].replace(/^['"]|['"]$/g, "") : null;
     const fields = {};
     const re = /<input\b[^>]*>/gi;
     let t;
@@ -115,6 +122,73 @@ function loginFields(html) {
     if (csrf && fields._csrf == null) fields._csrf = csrf;
     return { fields, action: form.action };
 }
+
+// ─── Login flow helpers (ported from ioBroker.vw-connect PR #482, Dec 2026) ──
+
+/** Name the Auth0 interstitial page at landingUrl, or null. */
+function classifyFlowState(landingUrl) {
+    const path = new URL(landingUrl).pathname;
+    if (/^\/v2\/login\/ui\/country\b/.test(path)) return "country";
+    if (/^\/v2\/login\/ui\/terms-and-conditions\b/.test(path)) return "terms-and-conditions";
+    if (/^\/v2\/login\/ui\/consent\b/.test(path) && !path.includes("/marketing")) return "consent";
+    if (/^\/v2\/login\/ui\/marketing-consent\b/.test(path)) return "marketing-consent";
+    return null;
+}
+
+/** Parse the `window._IDK = {Data: {...}}` blob the Auth0 SPA embeds. */
+function extractIdkData(html) {
+    const m = /window\._IDK\s*=\s*(\{[\s\S]*?\});/.exec(html || "");
+    if (!m) return null;
+    try {
+        const obj = JSON.parse(m[1]);
+        return obj && obj.Data ? obj.Data : null;
+    } catch { return null; }
+}
+
+/** The "allow" POST for the country / terms / consent pages. */
+function buildFlowStateBody(kind, data, fallbackCountry) {
+    if (!data || !data.state || !data.relayStateToken) return null;
+    const body = { state: data.state, relayState: data.relayStateToken, decision: "allow" };
+    if (kind === "country" || kind === "terms-and-conditions") {
+        body.countryOfResidence = String(data.countryOfResidence || data.countryCode || fallbackCountry).toUpperCase();
+    }
+    if (kind === "consent") {
+        const scopes = (data.scopes || []).filter(s => s && s.id).map(s => s.id);
+        if (!scopes.length) return null;
+        body.consentedScopes = scopes.join(",");
+    }
+    return body;
+}
+
+/** The marketing-consent "Not now" POST (grants no marketing consent). */
+function buildMarketingSkipBody(data) {
+    const body = {};
+    for (const ch of data.channels || []) {
+        if (ch && ch.channelId) body[`channel${ch.channelId}`] = ch.channelType === "NOT_USED" ? "not_used" : "true";
+    }
+    for (const [src, dst] of [["state", "state"], ["relayStateToken", "relayState"], ["mdKey", "mdKey"], ["mdLanguage", "mdLanguage"]]) {
+        if (data[src]) body[dst] = data[src];
+    }
+    return body;
+}
+
+/** Validated callback URL of the classic marketing-consent page, or null. */
+function marketingConsentCallback(landingUrl) {
+    const u = new URL(landingUrl);
+    if (!/\/consent\/marketing\//i.test(u.pathname)) return null;
+    const callback = u.searchParams.get("callback");
+    if (!callback) return null;
+    let cb;
+    try { cb = new URL(callback); } catch { return null; }
+    if (cb.protocol !== "https:" || cb.host !== new URL(IDENTITY_BASE).host ||
+        !["/oidc/v1/oauth/client/callback", "/oidc/v1/oauth/client/callback/success"].includes(cb.pathname)) {
+        return null;
+    }
+    return cb.toString();
+}
+
+/** URL without its query string, for logging (authorize URLs carry a nonce). */
+function noQuery(url) { return String(url).split("?", 1)[0]; }
 
 // ─── ZIP parser (built-in zlib, no external deps) ────────────────────────────
 
@@ -248,6 +322,11 @@ class CookieJar {
         return Object.entries(jar).map(([k, v]) => `${k}=${v}`).join("; ");
     }
 
+    get(url, name) {
+        const v = (this._store[new URL(url).hostname] || {})[name];
+        return v && v.trim() ? v : null;
+    }
+
     reset() { this._store = {}; }
 }
 
@@ -265,6 +344,7 @@ class VwEuDataActClient {
         let currentUrl = url;
         let currentMethod = method;
         let body = opts.body;
+        const follow = opts.follow !== false;
 
         for (let i = 0; i <= 10; i++) {
             const cookieHdr = this.jar.header(currentUrl);
@@ -291,12 +371,14 @@ class VwEuDataActClient {
             this.jar.set(currentUrl, setCookies);
 
             // Follow redirect manually
-            if (resp.status >= 301 && resp.status <= 308 && resp.headers.has("location")) {
+            if (follow && resp.status >= 301 && resp.status <= 308 && resp.headers.has("location")) {
                 currentUrl = new URL(resp.headers.get("location"), currentUrl).toString();
                 if (resp.status === 301 || resp.status === 302 || resp.status === 303) {
                     currentMethod = "GET";
                     body = undefined;
                 }
+                // Drain the redirect body so the connection can be reused
+                await resp.arrayBuffer().catch(() => {});
                 continue;
             }
 
@@ -305,11 +387,11 @@ class VwEuDataActClient {
         throw new Error(`Too many redirects from ${url}`);
     }
 
-    async _getText(url, headers) {
-        const { resp, finalUrl } = await this._fetch("GET", url, { headers });
+    async _getText(url, headers, follow = true) {
+        const { resp, finalUrl } = await this._fetch("GET", url, { headers, follow });
         const text = await resp.text();
-        this.log(`[weconnect] GET ${url} → ${resp.status} (${text.length}B)`);
-        return { status: resp.status, url: finalUrl, body: text };
+        this.log(`[weconnect] GET ${noQuery(url)} → ${resp.status} (${text.length}B)`);
+        return { status: resp.status, url: finalUrl, body: text, headers: resp.headers };
     }
 
     async _postForm(url, form, extra) {
@@ -319,7 +401,7 @@ class VwEuDataActClient {
             headers: extra || {},
         });
         const text = await resp.text();
-        this.log(`[weconnect] POST ${url} → ${resp.status} (${text.length}B) landed=${finalUrl}`);
+        this.log(`[weconnect] POST ${noQuery(url)} → ${resp.status} (${text.length}B) landed=${noQuery(finalUrl)}`);
         return { status: resp.status, url: finalUrl, body: text };
     }
 
@@ -357,49 +439,49 @@ class VwEuDataActClient {
         }
     }
 
+    /*
+     * Portal-initiated OIDC code flow (VW changed it 2026-12-17).
+     *
+     * The portal binds the login to a `login_nonce` cookie: the flow must start
+     * at /services/redirect/authentication (which sets the cookie and hands back
+     * an authorize URL carrying `nonce`), and the callback only issues the
+     * `access_token` cookie when the two match. Going straight to
+     * identity.vwgroup.io without the nonce lands with no session, and every
+     * proxy_api call then returns 401.
+     */
     async login() {
         this.log("[weconnect] Starting EU Data Act portal login");
+        this._loggedIn = false;
+        this.jar = new CookieJar();
 
-        // Prime portal session cookies
-        try { await this._getText(BASE_URL + "/"); } catch (_) { /* ignore */ }
-
-        // Build OIDC authorize URL with required state parameter
-        const params = new URLSearchParams({
-            client_id:     OIDC_CLIENT_ID,
-            response_type: "code",
-            scope:         OIDC_SCOPE,
-            state:         OIDC_STATE,
-            redirect_uri:  OIDC_REDIRECT,
-            prompt:        "login",
-        });
-        const authUrl = `${IDENTITY_BASE}/oidc/v1/authorize?${params.toString()}`;
-        const signin  = await this._getText(authUrl);
+        const authorizeUrl = await this._portalAuthorizeUrl();
+        const signin = await this._getText(authorizeUrl);
         if (signin.status !== 200) throw new Error(`VW identity authorize returned HTTP ${signin.status}`);
 
-        // Step 1: POST email (identifier step)
-        let { fields, action } = loginFields(signin.body);
-        if (!fields.hmac || !fields._csrf) throw new Error("Could not parse VW sign-in form – portal layout may have changed");
-        fields.email = this.email;
-        const idAction = new URL(action || "", signin.url).toString();
-        this.log(`[weconnect] Submitting email to ${idAction}`);
-        const pwPage   = await this._postForm(idAction, fields, { Referer: signin.url });
+        // VW Identity serves either the classic 2-step signin-service form
+        // (email → password) or the Auth0 universal login (/u/login, one POST
+        // with state/username/password). Detect by landing path.
+        let landing = /\/u\/login\b/.test(new URL(signin.url).pathname)
+            ? await this._loginAuth0(signin)
+            : await this._loginClassic(signin);
 
-        // Step 2: POST password (authenticate step)
-        ({ fields, action } = loginFields(pwPage.body));
-        if (!fields.hmac || !fields._csrf) {
-            const model = extractTemplateModel(pwPage.body) || {};
-            const msg   = (model.error && (model.error.text || model.error)) || "Identity portal did not return password form – check your email address";
-            throw new Error(msg);
+        // Optional marketing-consent page (classic flow): skip it by following
+        // the callback it embeds, without consenting.
+        const marketingCb = marketingConsentCallback(landing.url);
+        if (marketingCb) {
+            this.log("[weconnect] Skipping optional marketing-consent page");
+            landing = await this._getText(marketingCb, { Referer: landing.url });
         }
-        fields.email    = this.email;
-        fields.password = this.password;
-        const authAction = action ? new URL(action, pwPage.url).toString() : pwPage.url.split("?", 1)[0];
-        this.log(`[weconnect] Submitting password to ${authAction}`);
-        const landing    = await this._postForm(authAction, fields, { Referer: pwPage.url });
 
-        this.log(`[weconnect] Login landed at: ${landing.url} (status ${landing.status})`);
+        this.log(`[weconnect] Login landed at: ${noQuery(landing.url)} (status ${landing.status})`);
 
         if (landing.status >= 400) throw new Error(`VW login rejected (HTTP ${landing.status})`);
+        if (/\/signin-service\/v1\/consent\//.test(landing.url)) {
+            throw new SetupRequiredError(
+                "VW Identity shows a consent screen for the EU Data Act portal. " +
+                `Log in once at ${BASE_URL}/ in a browser and click Allow.`
+            );
+        }
         if (landing.url.includes("signin-service") || landing.url.includes("/error")) {
             const model   = extractTemplateModel(landing.body) || {};
             const errCode = model.error || new URL(landing.url).searchParams.get("error") || "unknown";
@@ -407,12 +489,129 @@ class VwEuDataActClient {
         }
         if (new URL(landing.url).host !== new URL(BASE_URL).host) {
             throw new Error(
-                `Login did not complete (landed at ${landing.url}). ` +
+                `Login did not complete (landed at ${noQuery(landing.url)}). ` +
                 `Please log in once at ${BASE_URL}/ in a browser to accept the EU Data Act portal consent.`
+            );
+        }
+        if (!this.jar.get(BASE_URL, "access_token")) {
+            throw new Error(
+                "Login did not establish an access_token cookie for the portal API " +
+                `(ended at ${noQuery(landing.url)}). The portal login flow may have changed again.`
             );
         }
         this.log("[weconnect] Login successful");
         this._loggedIn = true;
+    }
+
+    /** Ask the portal for the identity authorize URL (sets the login_nonce cookie). */
+    async _portalAuthorizeUrl() {
+        const page  = `/content/euda/${PORTAL_COUNTRY}/${PORTAL_LANGUAGE}`;
+        const qs    = new URLSearchParams({ brand: PORTAL_BRAND, method: "login" });
+        const start = await this._getText(
+            `${BASE_URL}/services/redirect/authentication?${qs}`,
+            { Referer: `${BASE_URL}${page}/login` },
+            false,
+        );
+        const landing = new URL(start.headers.get("location") || "/", BASE_URL + "/");
+        if (start.status !== 302 || landing.origin !== BASE_URL || landing.pathname !== page + "/redirect.html") {
+            throw new Error(`EU Data Act portal redirect failed (HTTP ${start.status})`);
+        }
+        let target;
+        try { target = new URL(landing.searchParams.get("redirect") || ""); }
+        catch { throw new Error("EU Data Act portal returned no identity redirect"); }
+        const endpoint = `${target.origin}${target.pathname}`;
+        if (![IDENTITY_BASE + "/oidc/v1/authorize", GROUP_AUTHORIZE_URL].includes(endpoint) ||
+            target.username || target.password || target.hash) {
+            throw new Error("Unexpected EU Data Act identity provider");
+        }
+        const p = target.searchParams;
+        for (const [key, value] of [["client_id", OIDC_CLIENT_ID], ["redirect_uri", OIDC_REDIRECT], ["response_type", "code"]]) {
+            if (p.getAll(key).length !== 1 || p.get(key) !== value) {
+                throw new Error(`Unexpected EU Data Act authorization parameter: ${key}`);
+            }
+        }
+        const nonce = p.get("nonce");
+        if (nonce !== null || endpoint === GROUP_AUTHORIZE_URL) {
+            const cookie = this.jar.get(BASE_URL, "login_nonce");
+            let decoded = null;
+            try { decoded = cookie ? decodeURIComponent(cookie) : null; } catch { /* malformed */ }
+            if (!decoded || !nonce || decoded !== nonce) {
+                throw new Error("Missing or mismatched EU Data Act login nonce");
+            }
+        }
+        const query = new URLSearchParams({
+            client_id:     OIDC_CLIENT_ID,
+            response_type: "code",
+            scope:         OIDC_SCOPE,
+            state:         OIDC_STATE,
+            redirect_uri:  OIDC_REDIRECT,
+            prompt:        "login",
+        });
+        if (nonce !== null) query.set("nonce", nonce);
+        // Never log the nonce.
+        this.log(`[weconnect] Portal handed off to ${endpoint}`);
+        return `${endpoint}?${query}`;
+    }
+
+    /** Classic signin-service flow: email step, then password step. */
+    async _loginClassic(signin) {
+        let { fields, action } = loginFields(signin.body);
+        if (!fields.hmac || !fields._csrf) throw new Error("Could not parse VW sign-in form – portal layout may have changed");
+        fields.email = this.email;
+        const idAction = new URL(action || "", signin.url).toString();
+        this.log("[weconnect] Submitting email");
+        const pwPage = await this._postForm(idAction, fields, { Referer: signin.url });
+        if (pwPage.status >= 400) throw new Error(`Identifier step returned HTTP ${pwPage.status}`);
+
+        ({ fields, action } = loginFields(pwPage.body));
+        if (!fields.hmac || !fields._csrf) {
+            const model = extractTemplateModel(pwPage.body) || {};
+            const msg   = (model.error && (model.error.text || model.error)) || "Identity portal did not return password form – check your email address";
+            throw new Error(String(msg));
+        }
+        fields.email    = this.email;
+        fields.password = this.password;
+        const authAction = action ? new URL(action, pwPage.url).toString() : noQuery(pwPage.url);
+        this.log("[weconnect] Submitting password");
+        return this._postForm(authAction, fields, { Referer: pwPage.url });
+    }
+
+    /** Auth0 universal login, then the /v2/login/ui/* interstitials. */
+    async _loginAuth0(signin) {
+        const { fields, action } = loginFields(signin.body);
+        if (!fields.state) throw new Error("Auth0 login page missing state – portal layout may have changed");
+        // No action attribute: post back to the page URL, ?state= included.
+        const postUrl = new URL(action || "", signin.url).toString();
+        this.log("[weconnect] Submitting Auth0 login");
+        let resp = await this._postForm(
+            postUrl,
+            { state: fields.state, username: this.email, password: this.password },
+            { Referer: signin.url },
+        );
+        // Advance through per-account flow-state pages: decision=allow for the
+        // country / terms / data consent pages, "Not now" for marketing.
+        const seen = new Set();
+        for (let i = 0; i < 10; i++) {
+            const kind = classifyFlowState(resp.url);
+            if (!kind || resp.status !== 200) break;
+            const data = extractIdkData(resp.body) || {};
+            const pageKey = `${kind}:${data.mdKey || ""}`;
+            if (seen.has(pageKey)) break;
+            seen.add(pageKey);
+            let body, target;
+            if (kind === "marketing-consent") {
+                if (!Object.keys(data).length) throw new Error("marketing-consent page has no _IDK data");
+                body   = buildMarketingSkipBody(data);
+                target = new URL("/v2/login/ui/marketing-consent/skip", resp.url).toString();
+            } else {
+                body = buildFlowStateBody(kind, data, PORTAL_COUNTRY);
+                if (!body) throw new Error(`${kind} page has no usable _IDK data`);
+                target = noQuery(resp.url);
+            }
+            this.log(`[weconnect] Auth0 flow-state: posting ${kind}`);
+            resp = await this._postForm(target, body, { Referer: resp.url });
+        }
+        return resp;
     }
 
     async ensureLogin() {
