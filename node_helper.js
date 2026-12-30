@@ -140,6 +140,7 @@ module.exports = NodeHelper.create({
         this.vin            = null;
         this.carData        = new Map();
         this._setupLogged   = false; // suppress repeated setup messages
+        this._reading       = false; // read loop already running
     },
 
     log(...args) {
@@ -247,6 +248,17 @@ module.exports = NodeHelper.create({
     socketNotificationReceived(notification, payload) {
         if (notification === "WECONNECT_CONFIG") {
             this.config = payload;
+            // Every frontend load (a page refresh, /api/refresh, a second
+            // browser) sends the config again. Starting a new loop each time
+            // stacked parallel pollers until the portal answered HTTP 429, so
+            // run one loop and just hand the reloaded page the latest data.
+            if (this._reading) {
+                if (this.carData.size) {
+                    this.sendSocketNotification("WECONNECT_CARDATA", JSON.stringify([...this.carData.entries()]));
+                }
+                return;
+            }
+            this._reading = true;
             this.startReadingData();
         }
     },
